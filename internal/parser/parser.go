@@ -1,7 +1,10 @@
 package parser
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -40,9 +43,20 @@ func ParseFile(path string) (*drevtypes.Pipeline, error) {
 // ParseBytes parses raw YAML bytes into a validated Pipeline.
 func ParseBytes(data []byte) (*drevtypes.Pipeline, error) {
 	var p drevtypes.Pipeline
-	if err := yaml.Unmarshal(data, &p); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+
+	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing YAML: %w", err)
 	}
+
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return nil, &ParseError{Message: "multiple YAML documents are not supported"}
+	} else if !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parsing YAML: %w", err)
+	}
+
 	if err := Validate(&p); err != nil {
 		return nil, err
 	}

@@ -330,3 +330,169 @@ jobs:
 		t.Errorf("expected empty timeout, got %q", p.Jobs[0].Timeout)
 	}
 }
+
+func TestStrictYAML_UnknownTopLevelField(t *testing.T) {
+	yml := `name: strict-top
+unknown_top: true
+jobs:
+  - name: build
+    image: alpine:latest
+    steps:
+      - name: s1
+        run: echo ok
+`
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected error for unknown top-level field, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "line 2") || !strings.Contains(msg, "unknown_top") || !strings.Contains(msg, "Pipeline") {
+		t.Errorf("expected line number, field name, and type context in error, got: %v", err)
+	}
+}
+
+func TestStrictYAML_UnknownJobField(t *testing.T) {
+	yml := `name: strict-job
+jobs:
+  - name: build
+    image: alpine:latest
+    depends:
+      - other
+    steps:
+      - name: s1
+        run: echo ok
+`
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected error for unknown job-level field, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "line 5") || !strings.Contains(msg, "depends") || !strings.Contains(msg, "Job") {
+		t.Errorf("expected line number, field name, and Job type context in error, got: %v", err)
+	}
+}
+
+func TestStrictYAML_UnknownStepField(t *testing.T) {
+	yml := `name: strict-step
+jobs:
+  - name: build
+    image: alpine:latest
+    steps:
+      - name: s1
+        command: echo ok
+`
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected error for unknown step-level field, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "line 7") || !strings.Contains(msg, "command") || !strings.Contains(msg, "Step") {
+		t.Errorf("expected line number, field name, and Step type context in error, got: %v", err)
+	}
+}
+
+func TestStrictYAML_MultipleDocumentsRejected(t *testing.T) {
+	yml := `name: doc1
+jobs:
+  - name: build
+    image: alpine:latest
+    steps:
+      - name: s1
+        run: echo one
+---
+name: doc2
+jobs:
+  - name: test
+    image: alpine:latest
+    steps:
+      - name: s2
+        run: echo two
+`
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected error for multiple YAML documents, got nil")
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Errorf("expected multiple YAML documents error, got: %v", err)
+	}
+}
+
+func TestStrictYAML_TrailingMalformedDocumentRejected(t *testing.T) {
+	yml := `name: doc1
+jobs:
+  - name: build
+    image: alpine:latest
+    steps:
+      - name: s1
+        run: echo one
+---
+[unclosed
+`
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected error for trailing malformed YAML document, got nil")
+	}
+	if !strings.Contains(err.Error(), "parsing YAML") {
+		t.Errorf("expected parsing YAML error, got: %v", err)
+	}
+}
+
+func TestStrictYAML_EmptyAndCommentOnlyReachValidation(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "whitespace", input: "   \n  \n"},
+		{name: "comment-only", input: "# just a comment\n# another comment\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseBytes([]byte(tc.input))
+			if err == nil {
+				t.Fatal("expected validation error, got nil")
+			}
+			var pe *ParseError
+			if !errors.As(err, &pe) {
+				t.Fatalf("expected *ParseError (missing name), got %T: %v", err, err)
+			}
+			if pe.Field != "name" {
+				t.Errorf("expected Field 'name', got %q", pe.Field)
+			}
+		})
+	}
+}
+
+func TestStrictYAML_InvalidSyntax(t *testing.T) {
+	yml := "name: broken\njobs:\n  - name: [unclosed\n"
+	_, err := ParseBytes([]byte(yml))
+	if err == nil {
+		t.Fatal("expected syntax error, got nil")
+	}
+	if !strings.Contains(err.Error(), "parsing YAML") || !strings.Contains(err.Error(), "line ") {
+		t.Errorf("expected parsing YAML error with line context, got: %v", err)
+	}
+}
+
+func TestParseFile_ExistingConfigFixtures(t *testing.T) {
+	fixtures := []string{
+		"../../configs/drev-ci.yml",
+		"../../configs/drev-ci-failing.yml",
+		"../../configs/example.drev.yml",
+	}
+	for _, path := range fixtures {
+		t.Run(path, func(t *testing.T) {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("fixture %s missing: %v", path, err)
+			}
+			p, err := ParseFile(path)
+			if err != nil {
+				t.Fatalf("expected fixture %s to parse cleanly, got: %v", path, err)
+			}
+			if p.Name == "" || len(p.Jobs) == 0 {
+				t.Errorf("unexpected empty pipeline from %s: %+v", path, p)
+			}
+		})
+	}
+}

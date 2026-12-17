@@ -197,6 +197,41 @@ func main() {
 	}
 	tokenCmd.AddCommand(tokenGenCmd)
 
+	var validateCmd = &cobra.Command{
+		Use:   "validate [pipeline-file]",
+		Short: "Validate a pipeline YAML file offline",
+		Args:  cobra.MaximumNArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			path := ""
+			if len(args) == 1 {
+				path = args[0]
+			}
+			if exitCode := ExecuteValidate(path, os.Stdout, os.Stderr); exitCode != 0 {
+				os.Exit(exitCode)
+			}
+		},
+	}
+
+	var cancelCmd = &cobra.Command{
+		Use:   "cancel <run-id>",
+		Short: "Cancel a pending or running pipeline run",
+		Args:  cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			exitCode := ExecuteCancel(cmd.Context(), CancelConfig{
+				ServerURL: serverURL,
+				Token:     token,
+				RunID:     args[0],
+				Timeout:   30 * time.Second,
+				Client:    client,
+				Out:       os.Stdout,
+				ErrOut:    os.Stderr,
+			})
+			if exitCode != 0 {
+				os.Exit(exitCode)
+			}
+		},
+	}
+
 	var versionCmd = &cobra.Command{
 		Use:   "version",
 		Short: "Print version",
@@ -205,7 +240,7 @@ func main() {
 		},
 	}
 
-	rootCmd.AddCommand(runCmd, statusCmd, logsCmd, tokenCmd, versionCmd)
+	rootCmd.AddCommand(runCmd, validateCmd, cancelCmd, statusCmd, logsCmd, tokenCmd, versionCmd)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
