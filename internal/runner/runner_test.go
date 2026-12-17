@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -880,5 +881,250 @@ func TestRunJob_CompletesBeforeTimeout(t *testing.T) {
 	err = r.RunJob(ctx, &drevtypes.Run{}, job, w, &buf)
 	if err != nil {
 		t.Fatalf("expected job to succeed before timeout, got: %v", err)
+	}
+}
+
+type closeTrackedReadCloser struct {
+	io.ReadCloser
+	closed atomic.Bool
+}
+
+func (c *closeTrackedReadCloser) Close() error {
+	c.closed.Store(true)
+	return c.ReadCloser.Close()
+}
+
+func TestRunJob_ContextCanceled_DuringLogStreaming_CleansUpContainer(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	trackedReader := &closeTrackedReadCloser{ReadCloser: pr}
+	logsStarted := make(chan struct{})
+
+	var removeCalled atomic.Bool
+	var removedContainerID string
+	var removeOpts container.RemoveOptions
+	var removeCtxHasDeadline bool
+	var removeCtxRemaining time.Duration
+
+	mock := &mockDockerClient{
+		containerCreateFn: func(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error) {
+			return container.CreateResponse{ID: "cancel-stream-container"}, nil
+		},
+		containerLogsFn: func(ctx context.Context, container string, options container.LogsOptions) (io.ReadCloser, error) {
+			close(logsStarted)
+			return trackedReader, nil
+		},
+		containerWaitFn: func(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+			return make(chan container.WaitResponse), make(chan error)
+		},
+		containerRemoveFn: func(ctx context.Context, containerID string, options container.RemoveOptions) error {
+			removeCalled.Store(true)
+			removedContainerID = containerID
+			removeOpts = options
+			if d, ok := ctx.Deadline(); ok {
+				removeCtxHasDeadline = true
+				removeCtxRemaining = time.Until(d)
+			}
+			return nil
+		},
+	}
+
+	r := NewWithClient(mock, &mockStore{})
+	job := &drevtypes.Job{
+		Name:  "stream-cancel-job",
+		Image: "alpine:latest",
+		Steps: []drevtypes.Step{{Name: "stream", Run: "sleep 60"}},
+	}
+
+	w, err := workspace.Create()
+	if err != nil {
+		t.Fatalf("creating workspace: %v", err)
+	}
+	defer w.Cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		<-logsStarted
+		cancel()
+	}()
+
+	var buf bytes.Buffer
+	err = r.RunJob(ctx, &drevtypes.Run{ID: "run-cancel-stream"}, job, w, &buf)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+
+	if !trackedReader.closed.Load() {
+		t.Error("expected logsReader.Close() to be called on context cancellation")
+	}
+	if !removeCalled.Load() {
+		t.Fatal("expected ContainerRemove to be called on cancellation")
+	}
+	if removedContainerID != "cancel-stream-container" {
+		t.Errorf("removed container = %q, want %q", removedContainerID, "cancel-stream-container")
+	}
+	if !removeOpts.Force {
+		t.Error("expected Force: true in ContainerRemove options")
+	}
+	if !removeCtxHasDeadline || removeCtxRemaining <= 0 || removeCtxRemaining > 16*time.Second {
+		t.Errorf("expected ~15s cleanup deadline, got hasDeadline=%v remaining=%v", removeCtxHasDeadline, removeCtxRemaining)
+	}
+}
+
+func TestRunJob_ContextCanceled_DuringContainerWait_CleansUpContainer(t *testing.T) {
+	waitStarted := make(chan struct{})
+
+	var removeCalled atomic.Bool
+	var removedContainerID string
+	var removeOpts container.RemoveOptions
+	var removeCtxHasDeadline bool
+	var removeCtxRemaining time.Duration
+
+	mock := &mockDockerClient{
+		containerCreateFn: func(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error) {
+			return container.CreateResponse{ID: "cancel-wait-container"}, nil
+		},
+		containerLogsFn: func(ctx context.Context, container string, options container.LogsOptions) (io.ReadCloser, error) {
+			// Return EOF immediately so RunJob advances to ContainerWait
+			return io.NopCloser(strings.NewReader("")), nil
+		},
+		containerWaitFn: func(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+			close(waitStarted)
+			return make(chan container.WaitResponse), make(chan error)
+		},
+		containerRemoveFn: func(ctx context.Context, containerID string, options container.RemoveOptions) error {
+			removeCalled.Store(true)
+			removedContainerID = containerID
+			removeOpts = options
+			if d, ok := ctx.Deadline(); ok {
+				removeCtxHasDeadline = true
+				removeCtxRemaining = time.Until(d)
+			}
+			return nil
+		},
+	}
+
+	r := NewWithClient(mock, &mockStore{})
+	job := &drevtypes.Job{
+		Name:  "wait-cancel-job",
+		Image: "alpine:latest",
+		Steps: []drevtypes.Step{{Name: "wait", Run: "sleep 60"}},
+	}
+
+	w, err := workspace.Create()
+	if err != nil {
+		t.Fatalf("creating workspace: %v", err)
+	}
+	defer w.Cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		<-waitStarted
+		cancel()
+	}()
+
+	var buf bytes.Buffer
+	err = r.RunJob(ctx, &drevtypes.Run{ID: "run-cancel-wait"}, job, w, &buf)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+
+	if !removeCalled.Load() {
+		t.Fatal("expected ContainerRemove to be called on ContainerWait cancellation")
+	}
+	if removedContainerID != "cancel-wait-container" {
+		t.Errorf("removed container = %q, want %q", removedContainerID, "cancel-wait-container")
+	}
+	if !removeOpts.Force {
+		t.Error("expected Force: true in ContainerRemove options")
+	}
+	if !removeCtxHasDeadline || removeCtxRemaining <= 0 || removeCtxRemaining > 16*time.Second {
+		t.Errorf("expected ~15s cleanup deadline, got hasDeadline=%v remaining=%v", removeCtxHasDeadline, removeCtxRemaining)
+	}
+}
+
+func TestRunJob_ContextCanceled_CleanupErrorLoggedAndDoesNotMask(t *testing.T) {
+	cases := []struct {
+		name        string
+		removeErr   error
+		wantWarning bool
+	}{
+		{
+			name:        "non-NotFound error logs warning without masking",
+			removeErr:   errors.New("daemon cleanup failure"),
+			wantWarning: true,
+		},
+		{
+			name:        "NotFound error is ignored without warning",
+			removeErr:   errdefs.NotFound(errors.New("no such container")),
+			wantWarning: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			defer pr.Close()
+
+			logsStarted := make(chan struct{})
+			mock := &mockDockerClient{
+				containerCreateFn: func(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error) {
+					return container.CreateResponse{ID: "cleanup-err-container-12345"}, nil
+				},
+				containerLogsFn: func(ctx context.Context, container string, options container.LogsOptions) (io.ReadCloser, error) {
+					close(logsStarted)
+					return pr, nil
+				},
+				containerRemoveFn: func(ctx context.Context, containerID string, options container.RemoveOptions) error {
+					return tc.removeErr
+				},
+			}
+
+			r := NewWithClient(mock, &mockStore{})
+			job := &drevtypes.Job{
+				Name:  "cleanup-warn-job",
+				Image: "alpine:latest",
+				Steps: []drevtypes.Step{{Name: "step", Run: "sleep 10"}},
+			}
+
+			w, err := workspace.Create()
+			if err != nil {
+				t.Fatalf("creating workspace: %v", err)
+			}
+			defer w.Cleanup()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			go func() {
+				<-logsStarted
+				cancel()
+			}()
+
+			var buf bytes.Buffer
+			err = r.RunJob(ctx, &drevtypes.Run{ID: "run-cleanup-warn"}, job, w, &buf)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected original context.Canceled to be preserved, got: %v", err)
+			}
+
+			logOut := buf.String()
+			hasWarning := strings.Contains(logOut, "[drev] warning: failed to remove container")
+			if tc.wantWarning && !hasWarning {
+				t.Errorf("expected warning in log output, got: %s", logOut)
+			}
+			if tc.wantWarning && !strings.Contains(logOut, "daemon cleanup failure") {
+				t.Errorf("expected underlying remove error in log output, got: %s", logOut)
+			}
+			if !tc.wantWarning && hasWarning {
+				t.Errorf("did not expect warning for NotFound error, got: %s", logOut)
+			}
+		})
 	}
 }

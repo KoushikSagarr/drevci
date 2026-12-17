@@ -227,7 +227,11 @@ func (r *Runner) RunJob(ctx context.Context, run *drevtypes.Run, job *drevtypes.
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		_ = r.docker.ContainerRemove(cleanupCtx, containerID, container.RemoveOptions{Force: true})
+		if rmErr := r.docker.ContainerRemove(cleanupCtx, containerID, container.RemoveOptions{Force: true}); rmErr != nil && !errdefs.IsNotFound(rmErr) {
+			if logWriter != nil {
+				fmt.Fprintf(logWriter, "[drev] warning: failed to remove container %s: %v\n", truncateID(containerID), rmErr)
+			}
+		}
 	}()
 
 	if err := r.docker.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
