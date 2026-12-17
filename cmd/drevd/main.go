@@ -275,6 +275,7 @@ func main() {
 
 			wh := webhook.New(s, q, p, stream, webhookSecret, webhookConfig)
 			h := api.New(s, sched, p, stream, q, workers, wh, logDir, notifEnabled)
+			h.SetRegistry(wp.Registry())
 
 			addr := fmt.Sprintf("%s:%d", host, port)
 			server := &http.Server{

@@ -15,6 +15,7 @@ import (
 
 	"github.com/drevci/drev/internal/auth"
 	"github.com/drevci/drev/internal/parser"
+	"github.com/drevci/drev/internal/pool"
 	"github.com/drevci/drev/internal/queue"
 	"github.com/drevci/drev/internal/scheduler"
 	"github.com/drevci/drev/internal/store"
@@ -37,11 +38,18 @@ type Handler struct {
 	webhookHandler       *webhook.GitHubHandler
 	notificationsEnabled bool
 	logger               *log.Logger
+	registry             *pool.ExecutionRegistry
 }
 
 // SetLogger sets a custom logger for request logging (e.g. for testing).
 func (h *Handler) SetLogger(l *log.Logger) {
 	h.logger = l
+}
+
+// SetRegistry sets the execution registry used for runtime cancellation dispatch.
+// It is a startup-time dependency setter and must be called before serving requests.
+func (h *Handler) SetRegistry(reg *pool.ExecutionRegistry) {
+	h.registry = reg
 }
 
 func New(
@@ -119,6 +127,7 @@ func (h *Handler) Routes() http.Handler {
 		r.Post("/api/v1/pipelines/trigger", h.trigger)
 		r.Get("/api/v1/runs", h.listRuns)
 		r.Get("/api/v1/runs/{runID}", h.getRun)
+		r.Post("/api/v1/runs/{runID}/cancel", h.cancelRun)
 		r.Get("/api/v1/runs/{runID}/jobs", h.getRunJobs)
 		r.Get("/api/v1/runs/{runID}/logs", h.getRunLogs)
 		r.Get("/api/v1/org", h.getOrg)
@@ -334,6 +343,124 @@ func (h *Handler) getRun(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(run)
+}
+
+// CancelRunningResponse represents the response when cancellation intent is accepted for a running run.
+type CancelRunningResponse struct {
+	ID                      string `json:"id"`
+	Status                  string `json:"status"`
+	CancellationRequested   bool   `json:"cancellation_requested"`
+	CancellationRequestedAt string `json:"cancellation_requested_at"`
+	Message                 string `json:"message"`
+}
+
+// CancelConflictResponse represents the response when attempting to cancel a terminal run.
+type CancelConflictResponse struct {
+	Error  string `json:"error"`
+	Status string `json:"status"`
+}
+
+func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "runID")
+	if strings.TrimSpace(runID) == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error": "run not found",
+		})
+		return
+	}
+
+	org := auth.GetOrgContext(r)
+	var orgID string
+	if org != nil {
+		if strings.TrimSpace(org.OrgID) == "" {
+			log.Printf("[api] reject cancelRun: authenticated SaaS context has empty OrgID")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "invalid tenant credentials: empty organization id",
+			})
+			return
+		}
+		orgID = org.OrgID
+	}
+
+	cancelRes, err := h.store.CancelRun(r.Context(), runID, orgID)
+	if err != nil {
+		if errors.Is(err, store.ErrRunNotFound) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "run not found",
+			})
+			return
+		}
+		if errors.Is(err, store.ErrRunAlreadyTerminal) {
+			var status string
+			if run, getErr := h.store.GetRun(r.Context(), runID); getErr == nil && run != nil {
+				status = string(run.Status)
+			}
+			if status == "" {
+				if strings.Contains(err.Error(), string(drevtypes.StatusSuccess)) {
+					status = string(drevtypes.StatusSuccess)
+				} else if strings.Contains(err.Error(), string(drevtypes.StatusFailed)) {
+					status = string(drevtypes.StatusFailed)
+				} else {
+					status = "terminal"
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(CancelConflictResponse{
+				Error:  fmt.Sprintf("cannot cancel run in terminal status: %s", status),
+				Status: status,
+			})
+			return
+		}
+
+		log.Printf("[api] cancelRun error for run %s: %v", runID, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error": "internal server error",
+		})
+		return
+	}
+
+	if cancelRes.WasRunning {
+		if h.registry != nil {
+			dispatched, regErr := h.registry.Cancel(runID, context.Canceled)
+			if regErr != nil {
+				log.Printf("[api] warning: execution registry cancel dispatch for run %s: %v", runID, regErr)
+			} else if !dispatched {
+				log.Printf("[api] execution registry recorded early cancellation intent for run %s", runID)
+			}
+		} else {
+			log.Printf("[api] warning: execution registry is nil, runtime cancellation not dispatched for run %s", runID)
+		}
+
+		cancelReqAt := time.Now().UTC().Format(time.RFC3339)
+		if cancelRes.Run != nil && cancelRes.Run.CancellationRequestedAt != nil {
+			cancelReqAt = cancelRes.Run.CancellationRequestedAt.UTC().Format(time.RFC3339)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(CancelRunningResponse{
+			ID:                      runID,
+			Status:                  string(drevtypes.StatusRunning),
+			CancellationRequested:   true,
+			CancellationRequestedAt: cancelReqAt,
+			Message:                 "pipeline cancellation requested",
+		})
+		return
+	}
+
+	// Pending run cancelled or already cancelled (idempotent)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(cancelRes.Run)
 }
 
 func (h *Handler) getRunJobs(w http.ResponseWriter, r *http.Request) {
