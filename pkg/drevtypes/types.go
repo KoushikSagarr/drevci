@@ -78,6 +78,9 @@ type Run struct {
 	StartedAt               time.Time  `json:"started_at"`
 	FinishedAt              time.Time  `json:"finished_at"`
 	CancellationRequestedAt *time.Time `json:"cancellation_requested_at,omitempty"`
+	GitHubInstallationID    *int64     `json:"github_installation_id,omitempty"`
+	GitHubRepoID            *int64     `json:"github_repo_id,omitempty"`
+	GitHubRepo              string     `json:"github_repo,omitempty"`
 	Jobs                    []RunJob   `json:"jobs"`
 }
 

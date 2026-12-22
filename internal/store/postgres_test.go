@@ -3725,3 +3725,23 @@ func TestPostgresStore_UpdateRunStatus_ConcurrentCancelAndSuccess_Linearization(
 		}
 	}
 }
+
+func TestPostgres_Migration008_FileExistsAndValid(t *testing.T) {
+	content, err := os.ReadFile("../../migrations/008_github_installation.sql")
+	if err != nil {
+		t.Fatalf("failed to read migration 008: %v", err)
+	}
+	sqlText := string(content)
+	for _, want := range []string{
+		"github_installation_id",
+		"github_repo_id",
+		"github_repo",
+		"BIGINT",
+		"TEXT",
+		"IF NOT EXISTS",
+	} {
+		if !strings.Contains(sqlText, want) {
+			t.Errorf("migration 008 missing expected token %q", want)
+		}
+	}
+}

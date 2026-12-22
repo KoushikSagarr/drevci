@@ -32,7 +32,10 @@ CREATE TABLE IF NOT EXISTS runs (
 	created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	failure_reason TEXT,
 	interrupted_stage TEXT,
-	cancellation_requested_at DATETIME
+	cancellation_requested_at DATETIME,
+	github_installation_id INTEGER,
+	github_repo_id INTEGER,
+	github_repo TEXT
 );
 
 CREATE TABLE IF NOT EXISTS run_jobs (
@@ -162,6 +165,9 @@ var requiredRunsColumns = []columnDef{
 	{name: "failure_reason", definition: "TEXT"},
 	{name: "interrupted_stage", definition: "TEXT"},
 	{name: "cancellation_requested_at", definition: "DATETIME"},
+	{name: "github_installation_id", definition: "INTEGER"},
+	{name: "github_repo_id", definition: "INTEGER"},
+	{name: "github_repo", definition: "TEXT"},
 }
 
 var requiredRunJobsColumns = []columnDef{
@@ -342,14 +348,14 @@ func (s *SQLiteStore) prepare() error {
 	var err error
 
 	s.stmtCreateRun, err = s.db.Prepare(
-		`INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		`INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 
 	s.stmtGetRun, err = s.db.Prepare(
-		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at
+		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo
 		 FROM runs WHERE id = ?`)
 	if err != nil {
 		return err
@@ -375,7 +381,7 @@ func (s *SQLiteStore) prepare() error {
 	}
 
 	s.stmtListRuns, err = s.db.Prepare(
-		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at
+		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo
 		 FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?`)
 	if err != nil {
 		return err
@@ -404,7 +410,7 @@ func (s *SQLiteStore) prepare() error {
 	}
 
 	s.stmtGetTerminalRuns, err = s.db.Prepare(
-		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at
+		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo
 		 FROM runs
 		 WHERE status IN ('success', 'failed', 'cancelled')
 		 ORDER BY created_at DESC, rowid DESC
@@ -414,7 +420,7 @@ func (s *SQLiteStore) prepare() error {
 	}
 
 	s.stmtGetRecentFailures, err = s.db.Prepare(
-		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at
+		`SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo
 		 FROM runs
 		 WHERE status = 'failed'
 		 ORDER BY created_at DESC, rowid DESC
@@ -499,6 +505,21 @@ func scanTimePtr(val *sql.NullString) *time.Time {
 	return nil
 }
 
+func nullInt64PtrParam(v *int64) interface{} {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func scanNullInt64Ptr(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	val := n.Int64
+	return &val
+}
+
 func scanRun(row interface {
 	Scan(...interface{}) error
 }) (*drevtypes.Run, error) {
@@ -508,6 +529,8 @@ func scanRun(row interface {
 	var startedAt, finishedAt sql.NullString
 	var failureReason, interruptedStage sql.NullString
 	var cancellationRequestedAt sql.NullString
+	var ghInstallationID, ghRepoID sql.NullInt64
+	var ghRepo sql.NullString
 
 	err := row.Scan(
 		&r.ID, &r.OrgID, &r.PipelineID, &status,
@@ -515,6 +538,7 @@ func scanRun(row interface {
 		&startedAt, &finishedAt,
 		&failureReason, &interruptedStage,
 		&cancellationRequestedAt,
+		&ghInstallationID, &ghRepoID, &ghRepo,
 	)
 	if err != nil {
 		return nil, err
@@ -529,6 +553,9 @@ func scanRun(row interface {
 	r.FailureReason = failureReason.String
 	r.InterruptedStage = interruptedStage.String
 	r.CancellationRequestedAt = scanTimePtr(&cancellationRequestedAt)
+	r.GitHubInstallationID = scanNullInt64Ptr(ghInstallationID)
+	r.GitHubRepoID = scanNullInt64Ptr(ghRepoID)
+	r.GitHubRepo = ghRepo.String
 	return &r, nil
 }
 
@@ -541,6 +568,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run *drevtypes.Run) error {
 		nullTimeParam(run.StartedAt), nullTimeParam(run.FinishedAt),
 		nullStr(run.FailureReason), nullStr(run.InterruptedStage),
 		nullTimePtrParam(run.CancellationRequestedAt),
+		nullInt64PtrParam(run.GitHubInstallationID), nullInt64PtrParam(run.GitHubRepoID), nullStr(run.GitHubRepo),
 	)
 	return err
 }
@@ -579,13 +607,14 @@ func (s *SQLiteStore) CreateRunWithLimit(ctx context.Context, run *drevtypes.Run
 
 	// 1. Insert parent run
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID, run.OrgID, run.PipelineID, string(run.Status),
 		run.TriggeredBy, nullStr(run.CommitSHA), nullStr(run.CommitMsg), nullStr(run.Branch),
 		nullTimeParam(run.StartedAt), nullTimeParam(run.FinishedAt),
 		nullStr(run.FailureReason), nullStr(run.InterruptedStage),
 		nullTimePtrParam(run.CancellationRequestedAt),
+		nullInt64PtrParam(run.GitHubInstallationID), nullInt64PtrParam(run.GitHubRepoID), nullStr(run.GitHubRepo),
 	)
 	if err != nil {
 		return fmt.Errorf("inserting sqlite run: %w", err)
@@ -1230,13 +1259,14 @@ func (s *SQLiteStore) CreateRunWithDelivery(
 
 	// 1. Insert run record first so dependent foreign keys are satisfied
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO runs (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID, run.OrgID, run.PipelineID, string(run.Status),
 		run.TriggeredBy, nullStr(run.CommitSHA), nullStr(run.CommitMsg), nullStr(run.Branch),
 		nullTimeParam(run.StartedAt), nullTimeParam(run.FinishedAt),
 		nullStr(run.FailureReason), nullStr(run.InterruptedStage),
 		nullTimePtrParam(run.CancellationRequestedAt),
+		nullInt64PtrParam(run.GitHubInstallationID), nullInt64PtrParam(run.GitHubRepoID), nullStr(run.GitHubRepo),
 	)
 	if err != nil {
 		return fmt.Errorf("inserting run: %w", err)
@@ -1350,7 +1380,8 @@ func (s *SQLiteStore) CancelRun(ctx context.Context, runID string, orgID string)
 	// 1. Fetch current run inside the transaction
 	r, err := scanRun(tx.QueryRowContext(ctx, `
 		SELECT id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch,
-		       started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at
+		       started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at,
+		       github_installation_id, github_repo_id, github_repo
 		FROM runs WHERE id = ?`, runID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrRunNotFound
