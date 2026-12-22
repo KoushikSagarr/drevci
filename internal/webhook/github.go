@@ -50,9 +50,13 @@ func New(
 }
 
 type PushPayload struct {
-	Ref        string `json:"ref"`
-	After      string `json:"after"`
+	Ref          string `json:"ref"`
+	After        string `json:"after"`
+	Installation *struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
 	Repository struct {
+		ID            int64  `json:"id"`
 		FullName      string `json:"full_name"`
 		CloneURL      string `json:"clone_url"`
 		DefaultBranch string `json:"default_branch"`
@@ -76,8 +80,11 @@ type PushPayload struct {
 }
 
 type PullRequestPayload struct {
-	Action      string `json:"action"` // "opened", "synchronize", "reopened", etc.
-	Number      int    `json:"number"`
+	Action       string `json:"action"` // "opened", "synchronize", "reopened", etc.
+	Number       int    `json:"number"`
+	Installation *struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
 	PullRequest struct {
 		ID     int64  `json:"id"`
 		Number int    `json:"number"`
@@ -99,12 +106,14 @@ type PullRequestPayload struct {
 			Ref  string `json:"ref"`
 			SHA  string `json:"sha"`
 			Repo struct {
+				ID       int64  `json:"id"`
 				FullName string `json:"full_name"`
 				CloneURL string `json:"clone_url"`
 			} `json:"repo"`
 		} `json:"base"`
 	} `json:"pull_request"`
 	Repository struct {
+		ID            int64  `json:"id"`
 		FullName      string `json:"full_name"`
 		CloneURL      string `json:"clone_url"`
 		DefaultBranch string `json:"default_branch"`
@@ -152,14 +161,16 @@ func (h *GitHubHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		repoFullName string
-		cloneURL     string
-		branch       string
-		sourceRef    string
-		commitSHA    string
-		commitMsg    string
-		triggeredBy  string
-		prNumber     int
+		repoFullName         string
+		cloneURL             string
+		branch               string
+		sourceRef            string
+		commitSHA            string
+		commitMsg            string
+		triggeredBy          string
+		prNumber             int
+		githubInstallationID *int64
+		githubRepoID         *int64
 	)
 
 	switch event {
@@ -199,6 +210,14 @@ func (h *GitHubHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			triggeredBy = payload.Sender.Login
 		}
 		prNumber = 0
+		if payload.Installation != nil && payload.Installation.ID > 0 {
+			id := payload.Installation.ID
+			githubInstallationID = &id
+		}
+		if payload.Repository.ID > 0 {
+			id := payload.Repository.ID
+			githubRepoID = &id
+		}
 
 	case "pull_request":
 		var payload PullRequestPayload
@@ -266,6 +285,18 @@ func (h *GitHubHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		if triggeredBy == "" {
 			triggeredBy = payload.Sender.Login
 		}
+		if payload.Installation != nil && payload.Installation.ID > 0 {
+			id := payload.Installation.ID
+			githubInstallationID = &id
+		}
+		repoID := payload.Repository.ID
+		if repoID <= 0 {
+			repoID = payload.PullRequest.Base.Repo.ID
+		}
+		if repoID > 0 {
+			id := repoID
+			githubRepoID = &id
+		}
 	}
 
 	if strings.Contains(repoFullName, "..") {
@@ -297,13 +328,16 @@ func (h *GitHubHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	run := &drevtypes.Run{
-		ID:          runID,
-		PipelineID:  pipeline.Name,
-		Status:      drevtypes.StatusPending,
-		CommitSHA:   commitSHA,
-		CommitMsg:   commitMsg,
-		Branch:      branch,
-		TriggeredBy: triggeredBy,
+		ID:                   runID,
+		PipelineID:           pipeline.Name,
+		Status:               drevtypes.StatusPending,
+		CommitSHA:            commitSHA,
+		CommitMsg:            commitMsg,
+		Branch:               branch,
+		TriggeredBy:          triggeredBy,
+		GitHubInstallationID: githubInstallationID,
+		GitHubRepoID:         githubRepoID,
+		GitHubRepo:           repoFullName,
 	}
 
 	// Atomically persist delivery claim, run, zero jobs, and bootstrap pipeline outbox spec in a single database transaction

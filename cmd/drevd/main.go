@@ -15,6 +15,7 @@ import (
 
 	"github.com/drevci/drev/internal/api"
 	"github.com/drevci/drev/internal/auth"
+	"github.com/drevci/drev/internal/githubapp"
 	"github.com/drevci/drev/internal/instance"
 	"github.com/drevci/drev/internal/notify"
 	"github.com/drevci/drev/internal/parser"
@@ -53,7 +54,7 @@ func main() {
 		Use:     "drevd",
 		Version: "0.1.0",
 		Short:   "Drev CI server daemon",
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if dockerHost == "" {
 				dockerHost = os.Getenv("DOCKER_HOST")
 			}
@@ -250,6 +251,23 @@ func main() {
 				fmt.Println("Notifications disabled (no webhooks configured)")
 			}
 
+			// GitHub App authentication (optional)
+			ghAppCfg, err := githubapp.LoadConfigFromEnv()
+			if err != nil {
+				return fmt.Errorf("invalid GitHub App configuration: %w", err)
+			}
+			var ghTokenProvider *githubapp.TokenProvider
+			if ghAppCfg.Enabled {
+				ghTokenProvider, err = githubapp.NewTokenProvider(ghAppCfg)
+				if err != nil {
+					return fmt.Errorf("failed to initialize GitHub App token provider: %w", err)
+				}
+				fmt.Printf("GitHub App authentication enabled (app_id=%d)\n", ghAppCfg.AppID)
+			} else {
+				fmt.Println("GitHub App authentication disabled")
+			}
+			_ = ghTokenProvider
+
 			q := queue.New(queueSize)
 			wp := pool.New(workers, q, sched, s, notif)
 
@@ -321,6 +339,7 @@ func main() {
 
 			// 2. Stop workers: cancel context to signal workers to terminate, and wait for pool to exit.
 			stopPool()
+			return nil
 		},
 	}
 

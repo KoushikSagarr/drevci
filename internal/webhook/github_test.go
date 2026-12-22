@@ -2140,3 +2140,337 @@ func TestGitHubWebhook_BootstrapSpec_OutboxRecoveryRoundTrip(t *testing.T) {
 		t.Fatal("expected recovered job to be enqueued in queue")
 	}
 }
+
+func TestWebhook_GitHubMetadata_Push(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer s.Close()
+
+	q := queue.New(10)
+	h := New(s, q, parser.NewParser(), streamer.New(t.TempDir()), "secret", "")
+
+	cases := []struct {
+		name               string
+		deliveryID         string
+		payload            map[string]interface{}
+		wantInstallationID *int64
+		wantRepoID         *int64
+		wantRepo           string
+	}{
+		{
+			name:       "valid installation and repository IDs",
+			deliveryID: "del-meta-push-1",
+			payload: map[string]interface{}{
+				"ref":   "refs/heads/main",
+				"after": "1111111111111111111111111111111111111111",
+				"installation": map[string]interface{}{
+					"id": 42001,
+				},
+				"repository": map[string]interface{}{
+					"id":        98001,
+					"full_name": "acme/web",
+					"clone_url": "https://github.com/acme/web.git",
+				},
+			},
+			wantInstallationID: int64Ptr(42001),
+			wantRepoID:         int64Ptr(98001),
+			wantRepo:           "acme/web",
+		},
+		{
+			name:       "missing installation and non-positive repository ID",
+			deliveryID: "del-meta-push-2",
+			payload: map[string]interface{}{
+				"ref":   "refs/heads/main",
+				"after": "2222222222222222222222222222222222222222",
+				"repository": map[string]interface{}{
+					"id":        0,
+					"full_name": "acme/legacy",
+					"clone_url": "https://github.com/acme/legacy.git",
+				},
+			},
+			wantInstallationID: nil,
+			wantRepoID:         nil,
+			wantRepo:           "acme/legacy",
+		},
+		{
+			name:       "non-positive installation ID",
+			deliveryID: "del-meta-push-3",
+			payload: map[string]interface{}{
+				"ref":   "refs/heads/main",
+				"after": "3333333333333333333333333333333333333333",
+				"installation": map[string]interface{}{
+					"id": -5,
+				},
+				"repository": map[string]interface{}{
+					"id":        -1,
+					"full_name": "acme/neg",
+					"clone_url": "https://github.com/acme/neg.git",
+				},
+			},
+			wantInstallationID: nil,
+			wantRepoID:         nil,
+			wantRepo:           "acme/neg",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(tc.payload)
+			req, _ := http.NewRequest("POST", "/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-Hub-Signature-256", signBody("secret", body))
+			req.Header.Set("X-GitHub-Event", "push")
+			req.Header.Set("X-GitHub-Delivery", tc.deliveryID)
+
+			rr := httptest.NewRecorder()
+			h.Handle(rr, req)
+			if rr.Code != http.StatusAccepted {
+				t.Fatalf("expected 202 Accepted, got %d: %s", rr.Code, rr.Body.String())
+			}
+
+			var resp map[string]interface{}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			runID, _ := resp["run_id"].(string)
+			run, err := s.GetRun(context.Background(), runID)
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			assertInt64PtrEqual(t, "GitHubInstallationID", run.GitHubInstallationID, tc.wantInstallationID)
+			assertInt64PtrEqual(t, "GitHubRepoID", run.GitHubRepoID, tc.wantRepoID)
+			if run.GitHubRepo != tc.wantRepo {
+				t.Errorf("GitHubRepo = %q, want %q", run.GitHubRepo, tc.wantRepo)
+			}
+		})
+	}
+}
+
+func TestWebhook_GitHubMetadata_PullRequest(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer s.Close()
+
+	q := queue.New(10)
+	h := New(s, q, parser.NewParser(), streamer.New(t.TempDir()), "secret", "")
+
+	cases := []struct {
+		name               string
+		deliveryID         string
+		payload            map[string]interface{}
+		wantInstallationID *int64
+		wantRepoID         *int64
+		wantRepo           string
+	}{
+		{
+			name:       "valid installation and repository IDs",
+			deliveryID: "del-meta-pr-1",
+			payload: map[string]interface{}{
+				"action": "opened",
+				"number": 12,
+				"installation": map[string]interface{}{
+					"id": 77001,
+				},
+				"pull_request": map[string]interface{}{
+					"number": 12,
+					"title":  "Add feature",
+					"head": map[string]interface{}{
+						"ref": "feature/x",
+						"sha": "4444444444444444444444444444444444444444",
+						"repo": map[string]interface{}{
+							"full_name": "acme/api",
+							"clone_url": "https://github.com/acme/api.git",
+							"fork":      false,
+						},
+					},
+					"base": map[string]interface{}{
+						"ref": "main",
+						"sha": "5555555555555555555555555555555555555555",
+						"repo": map[string]interface{}{
+							"id":        88001,
+							"full_name": "acme/api",
+							"clone_url": "https://github.com/acme/api.git",
+						},
+					},
+				},
+				"repository": map[string]interface{}{
+					"id":        88001,
+					"full_name": "acme/api",
+					"clone_url": "https://github.com/acme/api.git",
+				},
+			},
+			wantInstallationID: int64Ptr(77001),
+			wantRepoID:         int64Ptr(88001),
+			wantRepo:           "acme/api",
+		},
+		{
+			name:       "missing installation and non-positive IDs",
+			deliveryID: "del-meta-pr-2",
+			payload: map[string]interface{}{
+				"action": "synchronize",
+				"number": 13,
+				"installation": map[string]interface{}{
+					"id": 0,
+				},
+				"pull_request": map[string]interface{}{
+					"number": 13,
+					"title":  "Legacy PR",
+					"head": map[string]interface{}{
+						"ref": "feature/y",
+						"sha": "6666666666666666666666666666666666666666",
+						"repo": map[string]interface{}{
+							"full_name": "acme/api",
+							"clone_url": "https://github.com/acme/api.git",
+							"fork":      false,
+						},
+					},
+					"base": map[string]interface{}{
+						"ref": "main",
+						"sha": "7777777777777777777777777777777777777777",
+						"repo": map[string]interface{}{
+							"id":        0,
+							"full_name": "acme/api",
+							"clone_url": "https://github.com/acme/api.git",
+						},
+					},
+				},
+				"repository": map[string]interface{}{
+					"id":        -2,
+					"full_name": "acme/api",
+					"clone_url": "https://github.com/acme/api.git",
+				},
+			},
+			wantInstallationID: nil,
+			wantRepoID:         nil,
+			wantRepo:           "acme/api",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(tc.payload)
+			req, _ := http.NewRequest("POST", "/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-Hub-Signature-256", signBody("secret", body))
+			req.Header.Set("X-GitHub-Event", "pull_request")
+			req.Header.Set("X-GitHub-Delivery", tc.deliveryID)
+
+			rr := httptest.NewRecorder()
+			h.Handle(rr, req)
+			if rr.Code != http.StatusAccepted {
+				t.Fatalf("expected 202 Accepted, got %d: %s", rr.Code, rr.Body.String())
+			}
+
+			var resp map[string]interface{}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			runID, _ := resp["run_id"].(string)
+			run, err := s.GetRun(context.Background(), runID)
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			assertInt64PtrEqual(t, "GitHubInstallationID", run.GitHubInstallationID, tc.wantInstallationID)
+			assertInt64PtrEqual(t, "GitHubRepoID", run.GitHubRepoID, tc.wantRepoID)
+			if run.GitHubRepo != tc.wantRepo {
+				t.Errorf("GitHubRepo = %q, want %q", run.GitHubRepo, tc.wantRepo)
+			}
+		})
+	}
+}
+
+func TestWebhook_GitHubMetadata_DuplicateDeliveryPreservesOriginal(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer s.Close()
+
+	q := queue.New(10)
+	h := New(s, q, parser.NewParser(), streamer.New(t.TempDir()), "secret", "")
+
+	firstPayload := map[string]interface{}{
+		"ref":   "refs/heads/main",
+		"after": "8888888888888888888888888888888888888888",
+		"installation": map[string]interface{}{
+			"id": 1001,
+		},
+		"repository": map[string]interface{}{
+			"id":        2002,
+			"full_name": "acme/original",
+			"clone_url": "https://github.com/acme/original.git",
+		},
+	}
+	body1, _ := json.Marshal(firstPayload)
+	req1, _ := http.NewRequest("POST", "/webhooks/github", bytes.NewReader(body1))
+	req1.Header.Set("X-Hub-Signature-256", signBody("secret", body1))
+	req1.Header.Set("X-GitHub-Event", "push")
+	req1.Header.Set("X-GitHub-Delivery", "del-dup-meta-1")
+
+	rr1 := httptest.NewRecorder()
+	h.Handle(rr1, req1)
+	if rr1.Code != http.StatusAccepted {
+		t.Fatalf("first delivery expected 202, got %d: %s", rr1.Code, rr1.Body.String())
+	}
+	var resp1 map[string]interface{}
+	_ = json.Unmarshal(rr1.Body.Bytes(), &resp1)
+	runID, _ := resp1["run_id"].(string)
+
+	// Second delivery with same delivery ID but different installation/repo IDs
+	secondPayload := map[string]interface{}{
+		"ref":   "refs/heads/main",
+		"after": "8888888888888888888888888888888888888888",
+		"installation": map[string]interface{}{
+			"id": 9999,
+		},
+		"repository": map[string]interface{}{
+			"id":        8888,
+			"full_name": "acme/tampered",
+			"clone_url": "https://github.com/acme/tampered.git",
+		},
+	}
+	body2, _ := json.Marshal(secondPayload)
+	req2, _ := http.NewRequest("POST", "/webhooks/github", bytes.NewReader(body2))
+	req2.Header.Set("X-Hub-Signature-256", signBody("secret", body2))
+	req2.Header.Set("X-GitHub-Event", "push")
+	req2.Header.Set("X-GitHub-Delivery", "del-dup-meta-1")
+
+	rr2 := httptest.NewRecorder()
+	h.Handle(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("duplicate delivery expected 200, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+
+	run, err := s.GetRun(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertInt64PtrEqual(t, "GitHubInstallationID", run.GitHubInstallationID, int64Ptr(1001))
+	assertInt64PtrEqual(t, "GitHubRepoID", run.GitHubRepoID, int64Ptr(2002))
+	if run.GitHubRepo != "acme/original" {
+		t.Errorf("GitHubRepo = %q, want %q", run.GitHubRepo, "acme/original")
+	}
+}
+
+func int64Ptr(v int64) *int64 {
+	return &v
+}
+
+func assertInt64PtrEqual(t *testing.T, field string, got, want *int64) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Errorf("%s = %d, want nil", field, *got)
+		}
+		return
+	}
+	if got == nil {
+		t.Errorf("%s = nil, want %d", field, *want)
+		return
+	}
+	if *got != *want {
+		t.Errorf("%s = %d, want %d", field, *got, *want)
+	}
+}
