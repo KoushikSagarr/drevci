@@ -27,6 +27,7 @@ import (
 	"github.com/drevci/drev/internal/streamer"
 	"github.com/drevci/drev/internal/webhook"
 	"github.com/drevci/drev/internal/workspace"
+	"github.com/drevci/drev/pkg/drevtypes"
 	"github.com/joho/godotenv"
 	"github.com/spf13/cobra"
 )
@@ -187,6 +188,9 @@ func main() {
 				log.Printf("Warning: failed to reset ghost runs: %v", err)
 			} else if len(interruptedRunIDs) > 0 {
 				log.Printf("Recovered %d interrupted pipeline run(s) from previous session: %v", len(interruptedRunIDs), interruptedRunIDs)
+				for _, id := range interruptedRunIDs {
+					_ = s.EnqueueCheckRunDelivery(context.Background(), id, drevtypes.StatusFailed)
+				}
 			}
 
 			// 2. Initialize runner
@@ -257,16 +261,21 @@ func main() {
 				return fmt.Errorf("invalid GitHub App configuration: %w", err)
 			}
 			var ghTokenProvider *githubapp.TokenProvider
+			var checkReporter *githubapp.CheckRunReporter
 			if ghAppCfg.Enabled {
 				ghTokenProvider, err = githubapp.NewTokenProvider(ghAppCfg)
 				if err != nil {
 					return fmt.Errorf("failed to initialize GitHub App token provider: %w", err)
 				}
+				checksClient, err := githubapp.NewChecksClient(ghTokenProvider)
+				if err != nil {
+					return fmt.Errorf("failed to initialize GitHub Checks client: %w", err)
+				}
+				checkReporter = githubapp.NewCheckRunReporter(s, checksClient, os.Getenv("DREV_DASHBOARD_URL"))
 				fmt.Printf("GitHub App authentication enabled (app_id=%d)\n", ghAppCfg.AppID)
 			} else {
 				fmt.Println("GitHub App authentication disabled")
 			}
-			_ = ghTokenProvider
 
 			q := queue.New(queueSize)
 			wp := pool.New(workers, q, sched, s, notif)
@@ -282,6 +291,9 @@ func main() {
 			defer stopPool()
 
 			wp.Start(ctx)
+			if checkReporter != nil {
+				checkReporter.Start(ctx)
+			}
 
 			// 4. Recover pending durable outbox runs
 			recoverer := pool.NewOutboxRecoverer(s, q, stream)
@@ -339,6 +351,9 @@ func main() {
 
 			// 2. Stop workers: cancel context to signal workers to terminate, and wait for pool to exit.
 			stopPool()
+			if checkReporter != nil {
+				checkReporter.Stop()
+			}
 			return nil
 		},
 	}

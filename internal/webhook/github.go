@@ -381,6 +381,10 @@ func (h *GitHubHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if githubInstallationID != nil {
+		_ = h.store.EnqueueCheckRunDelivery(context.Background(), runID, drevtypes.StatusPending)
+	}
+
 	logW, err := h.streamer.Writer(runID)
 	if err != nil {
 		log.Printf("[webhook] failed to create log writer for run %s: %v", runID, err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/drevci/drev/pkg/drevtypes"
 	_ "modernc.org/sqlite"
@@ -117,5 +118,60 @@ func TestSQLite_CheckRunID_LegacyUpgrade(t *testing.T) {
 	}
 	if err := s.SetRunCheckRunID(context.Background(), "legacy-1", 54321); err != nil {
 		t.Fatalf("SetRunCheckRunID on upgraded db: %v", err)
+	}
+}
+
+func TestSQLite_CheckRunDelivery_PerClaimLeaseFencing(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	run := &drevtypes.Run{
+		ID:          "run-fence-1",
+		PipelineID:  "acme/web",
+		Status:      drevtypes.StatusPending,
+		TriggeredBy: "alice",
+	}
+	if err := s.CreateRun(ctx, run); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := s.EnqueueCheckRunDelivery(ctx, run.ID, drevtypes.StatusPending); err != nil {
+		t.Fatalf("EnqueueCheckRunDelivery: %v", err)
+	}
+
+	// Claim A with an already-expired lease duration (-1s) so Claim B can reclaim immediately.
+	claimedA, err := s.ClaimDueCheckRunDeliveries(ctx, -1*time.Second, 10)
+	if err != nil || len(claimedA) != 1 {
+		t.Fatalf("Claim A = %+v, err=%v", claimedA, err)
+	}
+	tokenA := claimedA[0].LeaseToken
+	if tokenA == "" {
+		t.Fatal("expected non-empty tokenA")
+	}
+
+	// Claim B reclaims the expired delivery and receives a different token B.
+	claimedB, err := s.ClaimDueCheckRunDeliveries(ctx, 30*time.Second, 10)
+	if err != nil || len(claimedB) != 1 {
+		t.Fatalf("Claim B = %+v, err=%v", claimedB, err)
+	}
+	tokenB := claimedB[0].LeaseToken
+	if tokenB == "" || tokenB == tokenA {
+		t.Fatalf("expected distinct tokenB, got %q (tokenA=%q)", tokenB, tokenA)
+	}
+
+	// Stale token A must be rejected by both CompleteCheckRunDelivery and RetryCheckRunDelivery.
+	if err := s.CompleteCheckRunDelivery(ctx, run.ID, tokenA, drevtypes.StatusPending); !errors.Is(err, ErrStaleCheckRunLease) {
+		t.Fatalf("CompleteCheckRunDelivery(tokenA) = %v, want ErrStaleCheckRunLease", err)
+	}
+	if err := s.RetryCheckRunDelivery(ctx, run.ID, tokenA, time.Now().UTC(), "stale"); !errors.Is(err, ErrStaleCheckRunLease) {
+		t.Fatalf("RetryCheckRunDelivery(tokenA) = %v, want ErrStaleCheckRunLease", err)
+	}
+
+	// Claim B can complete using token B.
+	if err := s.CompleteCheckRunDelivery(ctx, run.ID, tokenB, drevtypes.StatusPending); err != nil {
+		t.Fatalf("CompleteCheckRunDelivery(tokenB) = %v", err)
 	}
 }

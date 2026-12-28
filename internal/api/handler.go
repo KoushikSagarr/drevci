@@ -387,6 +387,9 @@ func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cancelRes, err := h.store.CancelRun(r.Context(), runID, orgID)
+	if err == nil && cancelRes != nil && cancelRes.Run != nil && cancelRes.Run.Status == drevtypes.StatusCancelled {
+		_ = h.store.EnqueueCheckRunDelivery(context.Background(), runID, drevtypes.StatusCancelled)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrRunNotFound) {
 			w.Header().Set("Content-Type", "application/json")

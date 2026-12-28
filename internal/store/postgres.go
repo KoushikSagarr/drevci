@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/drevci/drev/pkg/drevtypes"
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
 
@@ -1654,4 +1655,120 @@ func (s *PostgresStore) SetRunCheckRunID(ctx context.Context, runID string, chec
 		return fmt.Errorf("checking existing github_check_run_id: %w", err)
 	}
 	return ErrCheckRunAlreadySet
+}
+
+// EnqueueCheckRunDelivery records or updates a durable Check Run reconciliation request for runID.
+func (s *PostgresStore) EnqueueCheckRunDelivery(ctx context.Context, runID string, desiredStatus drevtypes.RunStatus) error {
+	if strings.TrimSpace(runID) == "" {
+		return fmt.Errorf("%w: runID cannot be empty", ErrRunNotFound)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO check_run_deliveries (run_id, desired_status, next_attempt_at, updated_at)
+		VALUES ($1, $2, NOW(), NOW())
+		ON CONFLICT (run_id) DO UPDATE SET
+			desired_status = EXCLUDED.desired_status,
+			next_attempt_at = NOW(),
+			updated_at = NOW()`,
+		runID, string(desiredStatus),
+	)
+	if err != nil {
+		return fmt.Errorf("enqueuing check run delivery: %w", err)
+	}
+	return nil
+}
+
+// ClaimDueCheckRunDeliveries atomically claims up to limit due Check Run deliveries,
+// assigning a unique per-claim fencing token to each claimed row.
+func (s *PostgresStore) ClaimDueCheckRunDeliveries(ctx context.Context, leaseDuration time.Duration, limit int) ([]ClaimedCheckRunDelivery, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	expiresAt := time.Now().UTC().Add(leaseDuration)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("beginning check run claim tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT run_id FROM check_run_deliveries
+		WHERE reported_status <> desired_status
+		  AND next_attempt_at <= NOW()
+		  AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+		ORDER BY updated_at ASC
+		LIMIT $1
+		FOR UPDATE SKIP LOCKED`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("querying due check run deliveries: %w", err)
+	}
+	var runIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scanning claimed check run delivery: %w", err)
+		}
+		runIDs = append(runIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(runIDs) == 0 {
+		return nil, nil
+	}
+
+	claimed := make([]ClaimedCheckRunDelivery, 0, len(runIDs))
+	for _, id := range runIDs {
+		token := uuid.NewString()
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE check_run_deliveries
+			SET lease_owner = $1, lease_expires_at = $2, updated_at = NOW()
+			WHERE run_id = $3`,
+			token, expiresAt, id,
+		); err != nil {
+			return nil, fmt.Errorf("claiming check run delivery %s: %w", id, err)
+		}
+		claimed = append(claimed, ClaimedCheckRunDelivery{RunID: id, LeaseToken: token})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing check run claim tx: %w", err)
+	}
+	return claimed, nil
+}
+
+// CompleteCheckRunDelivery marks a claimed Check Run delivery as reported at reportedStatus and releases the lease.
+func (s *PostgresStore) CompleteCheckRunDelivery(ctx context.Context, runID string, leaseToken string, reportedStatus drevtypes.RunStatus) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE check_run_deliveries
+		SET reported_status = $1, lease_owner = '', lease_expires_at = NULL, last_error = '', updated_at = NOW()
+		WHERE run_id = $2 AND lease_owner = $3`,
+		string(reportedStatus), runID, leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("completing check run delivery: %w", err)
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return ErrStaleCheckRunLease
+	}
+	return nil
+}
+
+// RetryCheckRunDelivery records a transient failure, schedules nextAttemptAt, and releases the lease.
+func (s *PostgresStore) RetryCheckRunDelivery(ctx context.Context, runID string, leaseToken string, nextAttemptAt time.Time, lastErr string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE check_run_deliveries
+		SET attempts = attempts + 1, next_attempt_at = $1, lease_owner = '', lease_expires_at = NULL, last_error = $2, updated_at = NOW()
+		WHERE run_id = $3 AND lease_owner = $4`,
+		nextAttemptAt.UTC(), lastErr, runID, leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("retrying check run delivery: %w", err)
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return ErrStaleCheckRunLease
+	}
+	return nil
 }

@@ -97,6 +97,7 @@ func (p *Pool) processJob(ctx context.Context, job *queue.Job) {
 			}
 			return
 		}
+		_ = p.store.EnqueueCheckRunDelivery(context.Background(), job.RunID, drevtypes.StatusRunning)
 	}
 
 	// Create run-scoped cancellation context derived from the daemon/worker lifecycle context.
@@ -147,6 +148,8 @@ func (p *Pool) processJob(ctx context.Context, job *queue.Job) {
 		log.Printf("[pool] warning: run %s left in non-terminal status %q by scheduler, skipping notification", job.RunID, storedRun.Status)
 		return
 	}
+
+	_ = p.store.EnqueueCheckRunDelivery(context.Background(), job.RunID, storedRun.Status)
 
 	// Fire notification asynchronously with the exact stored run — never block the worker
 	if p.notifier != nil {
