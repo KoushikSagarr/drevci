@@ -81,6 +81,7 @@ type Run struct {
 	GitHubInstallationID    *int64     `json:"github_installation_id,omitempty"`
 	GitHubRepoID            *int64     `json:"github_repo_id,omitempty"`
 	GitHubRepo              string     `json:"github_repo,omitempty"`
+	GitHubCheckRunID        *int64     `json:"github_check_run_id,omitempty"`
 	Jobs                    []RunJob   `json:"jobs"`
 }
 

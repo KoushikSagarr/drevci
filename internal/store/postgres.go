@@ -238,7 +238,7 @@ func scanPgRun(row interface {
 	var startedAt, finishedAt sql.NullTime
 	var failureReason, interruptedStage sql.NullString
 	var cancellationRequestedAt sql.NullTime
-	var ghInstallationID, ghRepoID sql.NullInt64
+	var ghInstallationID, ghRepoID, ghCheckRunID sql.NullInt64
 	var ghRepo sql.NullString
 
 	err := row.Scan(
@@ -247,7 +247,7 @@ func scanPgRun(row interface {
 		&startedAt, &finishedAt,
 		&failureReason, &interruptedStage,
 		&cancellationRequestedAt,
-		&ghInstallationID, &ghRepoID, &ghRepo,
+		&ghInstallationID, &ghRepoID, &ghRepo, &ghCheckRunID,
 	)
 	if err != nil {
 		return nil, err
@@ -265,6 +265,7 @@ func scanPgRun(row interface {
 	r.GitHubInstallationID = scanNullInt64Ptr(ghInstallationID)
 	r.GitHubRepoID = scanNullInt64Ptr(ghRepoID)
 	r.GitHubRepo = scanNullString(&ghRepo)
+	r.GitHubCheckRunID = scanNullInt64Ptr(ghCheckRunID)
 	return &r, nil
 }
 
@@ -273,14 +274,14 @@ func scanPgRun(row interface {
 func (s *PostgresStore) CreateRun(ctx context.Context, run *drevtypes.Run) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO runs
-		  (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+		  (id, org_id, pipeline_name, status, triggered_by, commit_sha, commit_msg, branch, started_at, finished_at, failure_reason, interrupted_stage, cancellation_requested_at, github_installation_id, github_repo_id, github_repo, github_check_run_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		run.ID, pgNullStr(run.OrgID), run.PipelineID, string(run.Status),
 		run.TriggeredBy, pgNullStr(run.CommitSHA), pgNullStr(run.CommitMsg), pgNullStr(run.Branch),
 		pgNullTime(run.StartedAt), pgNullTime(run.FinishedAt),
 		pgNullStr(run.FailureReason), pgNullStr(run.InterruptedStage),
 		pgNullTimePtr(run.CancellationRequestedAt),
-		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo),
+		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo), pgNullInt64Ptr(run.GitHubCheckRunID),
 	)
 	return err
 }
@@ -342,7 +343,7 @@ func (s *PostgresStore) CreateRunWithLimit(ctx context.Context, run *drevtypes.R
 		pgNullTime(run.StartedAt), pgNullTime(run.FinishedAt),
 		pgNullStr(run.FailureReason), pgNullStr(run.InterruptedStage),
 		pgNullTimePtr(run.CancellationRequestedAt),
-		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo),
+		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo), pgNullInt64Ptr(run.GitHubCheckRunID),
 	)
 	if err != nil {
 		return fmt.Errorf("inserting postgres run: %w", err)
@@ -389,7 +390,7 @@ func (s *PostgresStore) GetRun(ctx context.Context, id string) (*drevtypes.Run, 
 		SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 		       commit_sha, commit_msg, branch, started_at, finished_at,
 		       failure_reason, interrupted_stage, cancellation_requested_at,
-		       github_installation_id, github_repo_id, github_repo
+		       github_installation_id, github_repo_id, github_repo, github_check_run_id
 		FROM runs WHERE id = $1`, id)
 
 	r, err := scanPgRun(row)
@@ -477,7 +478,7 @@ func (s *PostgresStore) listRuns(ctx context.Context, orgID string, limit int) (
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs WHERE org_id = $1
 			ORDER BY created_at DESC LIMIT $2`, orgID, limit)
 	} else {
@@ -485,7 +486,7 @@ func (s *PostgresStore) listRuns(ctx context.Context, orgID string, limit int) (
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs ORDER BY created_at DESC LIMIT $1`, limit)
 	}
 	if err != nil {
@@ -939,7 +940,7 @@ func (s *PostgresStore) GetRunStats(ctx context.Context, orgID string, sampleLim
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs
 			WHERE org_id = $1 AND status IN ('success', 'failed', 'cancelled')
 			ORDER BY created_at DESC
@@ -949,7 +950,7 @@ func (s *PostgresStore) GetRunStats(ctx context.Context, orgID string, sampleLim
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs
 			WHERE status IN ('success', 'failed', 'cancelled')
 			ORDER BY created_at DESC
@@ -1012,7 +1013,7 @@ func (s *PostgresStore) GetRunStats(ctx context.Context, orgID string, sampleLim
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs
 			WHERE org_id = $1 AND status = 'failed'
 			ORDER BY created_at DESC
@@ -1022,7 +1023,7 @@ func (s *PostgresStore) GetRunStats(ctx context.Context, orgID string, sampleLim
 			SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 			       commit_sha, commit_msg, branch, started_at, finished_at,
 			       failure_reason, interrupted_stage, cancellation_requested_at,
-			       github_installation_id, github_repo_id, github_repo
+			       github_installation_id, github_repo_id, github_repo, github_check_run_id
 			FROM runs
 			WHERE status = 'failed'
 			ORDER BY created_at DESC
@@ -1124,7 +1125,7 @@ func (s *PostgresStore) CreateRunWithDelivery(
 		pgNullTime(run.StartedAt), pgNullTime(run.FinishedAt),
 		pgNullStr(run.FailureReason), pgNullStr(run.InterruptedStage),
 		pgNullTimePtr(run.CancellationRequestedAt),
-		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo),
+		pgNullInt64Ptr(run.GitHubInstallationID), pgNullInt64Ptr(run.GitHubRepoID), pgNullStr(run.GitHubRepo), pgNullInt64Ptr(run.GitHubCheckRunID),
 	)
 	if err != nil {
 		return fmt.Errorf("inserting postgres run: %w", err)
@@ -1247,7 +1248,7 @@ func (s *PostgresStore) CancelRun(ctx context.Context, runID string, orgID strin
 		SELECT id, COALESCE(org_id,''), pipeline_name, status, triggered_by,
 		       commit_sha, commit_msg, branch, started_at, finished_at,
 		       failure_reason, interrupted_stage, cancellation_requested_at,
-		       github_installation_id, github_repo_id, github_repo
+		       github_installation_id, github_repo_id, github_repo, github_check_run_id
 		FROM runs WHERE id = $1 FOR UPDATE`, runID)
 	r, err := scanPgRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1617,4 +1618,40 @@ func (s *PostgresStore) GetDelivery(ctx context.Context, deliveryID string) (*dr
 	}
 	d.CreatedAt = scanNullTime(&createdAt)
 	return &d, nil
+}
+
+// SetRunCheckRunID atomically persists checkRunID on the run only if github_check_run_id is currently NULL.
+// Returns ErrRunNotFound if the run does not exist, or ErrCheckRunAlreadySet if a Check Run ID is already stored.
+func (s *PostgresStore) SetRunCheckRunID(ctx context.Context, runID string, checkRunID int64) error {
+	if strings.TrimSpace(runID) == "" {
+		return fmt.Errorf("%w: runID cannot be empty", ErrRunNotFound)
+	}
+	if checkRunID <= 0 {
+		return errors.New("checkRunID must be positive")
+	}
+
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET github_check_run_id = $1 WHERE id = $2 AND github_check_run_id IS NULL`,
+		checkRunID, runID,
+	)
+	if err != nil {
+		return fmt.Errorf("setting github_check_run_id: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("checking rows affected for github_check_run_id: %w", err)
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var existing sql.NullInt64
+	err = s.db.QueryRowContext(ctx, `SELECT github_check_run_id FROM runs WHERE id = $1`, runID).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRunNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("checking existing github_check_run_id: %w", err)
+	}
+	return ErrCheckRunAlreadySet
 }
