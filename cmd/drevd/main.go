@@ -54,7 +54,7 @@ func main() {
 
 	var rootCmd = &cobra.Command{
 		Use:     "drevd",
-		Version: "0.1.0",
+		Version: "0.2.0",
 		Short:   "Drev CI server daemon",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dockerHost == "" {
@@ -328,7 +328,7 @@ func main() {
 			}
 
 			fmt.Println("┌──────────────────────────────┐")
-			fmt.Printf("│   Drev CI  v0.1.0           │\n")
+			fmt.Printf("│   Drev CI  v0.2.0           │\n")
 			fmt.Printf("│   http://%-17s │\n", addr)
 			fmt.Printf("│   Workers: %-17d │\n", workers)
 			fmt.Println("└──────────────────────────────┘")
@@ -394,7 +394,7 @@ func main() {
 		Use:   "version",
 		Short: "Print version",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Println("Drev CI v0.1.0")
+			fmt.Println("Drev CI v0.2.0")
 		},
 	}
 	rootCmd.AddCommand(versionCmd)

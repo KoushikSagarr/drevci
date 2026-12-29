@@ -51,7 +51,7 @@ func main() {
 
 	var rootCmd = &cobra.Command{
 		Use:     "drev",
-		Version: "0.1.0",
+		Version: "0.2.0",
 	}
 	rootCmd.SetVersionTemplate("Drev CI v{{.Version}}\n")
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "http://localhost:9090", "server URL")
@@ -236,7 +236,7 @@ func main() {
 		Use:   "version",
 		Short: "Print version",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Println("Drev CI v0.1.0")
+			fmt.Println("Drev CI v0.2.0")
 		},
 	}
 

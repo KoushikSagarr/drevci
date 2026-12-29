@@ -496,3 +496,52 @@ func TestParseFile_ExistingConfigFixtures(t *testing.T) {
 		})
 	}
 }
+
+func TestParseBytes_JobSecretsValidation(t *testing.T) {
+	valid := `
+name: secrets-valid
+jobs:
+  - name: build
+    image: alpine
+    secrets:
+      - API_TOKEN
+      - _DB_PASS_2
+    steps:
+      - name: ok
+        run: echo ok
+`
+	if _, err := ParseBytes([]byte(valid)); err != nil {
+		t.Fatalf("expected valid secrets YAML to pass, got %v", err)
+	}
+
+	invalidName := `
+name: secrets-invalid
+jobs:
+  - name: build
+    image: alpine
+    secrets:
+      - BAD-NAME
+    steps:
+      - name: ok
+        run: echo ok
+`
+	if _, err := ParseBytes([]byte(invalidName)); err == nil {
+		t.Fatal("expected error for invalid secret name")
+	}
+
+	dup := `
+name: secrets-dup
+jobs:
+  - name: build
+    image: alpine
+    secrets:
+      - API_TOKEN
+      - API_TOKEN
+    steps:
+      - name: ok
+        run: echo ok
+`
+	if _, err := ParseBytes([]byte(dup)); err == nil {
+		t.Fatal("expected error for duplicate secret name")
+	}
+}

@@ -146,7 +146,7 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":                "ok",
-		"version":               "0.1.0",
+		"version":               "0.2.0",
 		"notifications_enabled": h.notificationsEnabled,
 	})
 }

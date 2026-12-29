@@ -310,3 +310,46 @@ MIT License — see [LICENSE](LICENSE) file.
 ## Author
 
 Built by the Drev team. Questions? [Open an issue](https://github.com/drevci/drev/issues) on GitHub.
+
+---
+
+## v0.2.0 Features & Operator Reference
+
+### CLI Commands
+- `drev validate [path]` — Offline strict YAML validation (defaults to `.drev.yml`). Rejects unknown fields, multiple YAML documents, cycles, and invalid/duplicate `jobs[].secrets` names without requiring a daemon or `DREV_SECRETS_KEY`.
+- `drev cancel <run-id>` — Cancels a pending or running pipeline via `POST /api/v1/runs/{runID}/cancel` using the configured server URL and `DREV_TOKEN`.
+
+### GitHub App & Check Runs
+Set the following environment variables on `drevd` to enable GitHub App authentication and durable Check Run reporting (`queued` → `in_progress` → `completed`):
+- `DREV_GITHUB_APP_ID` — Positive integer GitHub App ID.
+- `DREV_GITHUB_APP_PRIVATE_KEY` or `DREV_GITHUB_APP_PRIVATE_KEY_FILE` — RSA private key PEM (PKCS#1 or PKCS#8). Do not set both.
+- `DREV_GITHUB_API_URL` — Optional API base URL (default: `https://api.github.com`).
+- `DREV_DASHBOARD_URL` — Optional dashboard base URL used for Check Run `details_url`.
+
+Required GitHub App permission: **Checks: Read & write**. Fork PR webhooks remain rejected by default (`403 Forbidden`).
+
+### Secrets Management
+- `DREV_SECRETS_KEY` — Optional standard Base64-encoded 32-byte AES-256-GCM key (`openssl rand -base64 32`). If unset, `drevd` starts normally and secret API writes / secret-dependent jobs fail closed. Malformed keys fail startup. **Losing `DREV_SECRETS_KEY` makes stored secrets unrecoverable.**
+- Authenticated API endpoints (values must be ≥ 4 bytes; responses never return plaintext, ciphertext, or nonce):
+  - `PUT /api/v1/secrets/{name}` — Body: `{"value":"...","repo":"owner/repo"}` (`repo` optional for org/global scope).
+  - `GET /api/v1/secrets` — Optional `?repo=owner/repo`. Returns metadata only.
+  - `DELETE /api/v1/secrets/{name}` — Optional `?repo=owner/repo`. Returns `204 No Content`.
+- Scope & authorization: Organization API tokens isolate secrets by `org_id`. `repo` is caller-supplied (no per-repository RBAC yet).
+- Pipeline YAML syntax:
+  ```yaml
+  jobs:
+    - name: deploy
+      image: alpine
+      secrets:
+        - API_TOKEN
+      steps:
+        - name: run
+          run: ./deploy.sh
+  ```
+- **Trust boundary:** Encryption at rest and streaming log redaction (`[REDACTED]`) protect database backups and logs, but cannot protect secrets from a compromised Docker daemon/host root or a malicious pipeline authorized to receive them.
+
+### Phase 2.7.2 Live Integration Verification Checklist
+- [ ] Run `drevd` with SQLite and Docker: trigger a pipeline, verify live container execution, streaming redaction, and cancellation container teardown.
+- [ ] Run `drevd` with PostgreSQL (`DREV_DB_TYPE=postgres`, `DREV_DB_URL`): verify migrations `001`–`011`, concurrent `ClaimDueCheckRunDeliveries` (`FOR UPDATE SKIP LOCKED`), and `secrets` CRUD/resolution parity.
+- [ ] Run `drev validate` against valid and invalid `.drev.yml` files and confirm exit codes.
+- [ ] Trigger a test webhook from a GitHub App installation (optional) and confirm `queued` → `in_progress` → `completed` Check Run updates.

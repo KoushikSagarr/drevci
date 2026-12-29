@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -133,6 +134,24 @@ func Validate(p *drevtypes.Pipeline) error {
 				}
 			}
 		}
+
+		seenSecrets := make(map[string]bool, len(job.Secrets))
+		for j, sec := range job.Secrets {
+			name := strings.TrimSpace(sec)
+			if name == "" || len(name) > 128 || !secretNamePattern.MatchString(name) {
+				return &ParseError{
+					Field:   fmt.Sprintf("jobs[%d].secrets[%d]", i, j),
+					Message: fmt.Sprintf("secret name %q in job %q is invalid (must match ^[A-Za-z_][A-Za-z0-9_]*$, max 128 chars)", sec, job.Name),
+				}
+			}
+			if seenSecrets[name] {
+				return &ParseError{
+					Field:   fmt.Sprintf("jobs[%d].secrets[%d]", i, j),
+					Message: fmt.Sprintf("duplicate secret %q in job %q", name, job.Name),
+				}
+			}
+			seenSecrets[name] = true
+		}
 	}
 
 	for _, job := range p.Jobs {
@@ -212,3 +231,5 @@ func detectCycle(jobs []drevtypes.Job) error {
 
 	return nil
 }
+
+var secretNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
