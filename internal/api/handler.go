@@ -18,6 +18,7 @@ import (
 	"github.com/drevci/drev/internal/pool"
 	"github.com/drevci/drev/internal/queue"
 	"github.com/drevci/drev/internal/scheduler"
+	"github.com/drevci/drev/internal/secrets"
 	"github.com/drevci/drev/internal/store"
 	"github.com/drevci/drev/internal/streamer"
 	"github.com/drevci/drev/internal/webhook"
@@ -39,6 +40,7 @@ type Handler struct {
 	notificationsEnabled bool
 	logger               *log.Logger
 	registry             *pool.ExecutionRegistry
+	secretsCipher        *secrets.Cipher
 }
 
 // SetLogger sets a custom logger for request logging (e.g. for testing).
@@ -128,6 +130,9 @@ func (h *Handler) Routes() http.Handler {
 		r.Get("/api/v1/runs", h.listRuns)
 		r.Get("/api/v1/runs/{runID}", h.getRun)
 		r.Post("/api/v1/runs/{runID}/cancel", h.cancelRun)
+		r.Put("/api/v1/secrets/{name}", h.putSecret)
+		r.Get("/api/v1/secrets", h.listSecrets)
+		r.Delete("/api/v1/secrets/{name}", h.deleteSecret)
 		r.Get("/api/v1/runs/{runID}/jobs", h.getRunJobs)
 		r.Get("/api/v1/runs/{runID}/logs", h.getRunLogs)
 		r.Get("/api/v1/org", h.getOrg)

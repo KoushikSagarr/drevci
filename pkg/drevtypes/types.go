@@ -52,6 +52,7 @@ type Job struct {
 	Timeout   string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	Steps     []Step            `yaml:"steps"             json:"steps"`
 	Env       map[string]string `yaml:"env"               json:"env"`
+	Secrets   []string          `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	DependsOn []string          `yaml:"depends_on"        json:"depends_on"`
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/drevci/drev/internal/secrets"
 	"github.com/drevci/drev/internal/store"
 	"github.com/drevci/drev/internal/workspace"
 	"github.com/drevci/drev/pkg/drevtypes"
@@ -54,7 +55,8 @@ type Scheduler struct {
 	runner       JobRunner
 	store        store.Store
 	hostFallback *drevtypes.Pipeline
-	workspaceDir string
+	workspaceDir  string
+	secretsCipher *secrets.Cipher
 }
 
 // New creates a new Scheduler with optional configuration options.
@@ -70,6 +72,12 @@ func New(runner JobRunner, store store.Store, opts ...Option) *Scheduler {
 }
 
 // copyPipeline creates an independent shallow copy of a pipeline and its job slice/env map.
+// SetSecretsCipher sets the AES-256-GCM cipher used to resolve job secrets at runtime.
+// Must be called during startup before running pipelines.
+func (s *Scheduler) SetSecretsCipher(c *secrets.Cipher) {
+	s.secretsCipher = c
+}
+
 func copyPipeline(p *drevtypes.Pipeline) *drevtypes.Pipeline {
 	if p == nil {
 		return nil
@@ -641,7 +649,64 @@ func (s *Scheduler) RunPipeline(ctx context.Context, pipeline *drevtypes.Pipelin
 				}
 			}
 
-			err = s.runner.RunJob(jobCtx, run, &job, jobWorkspace, logWriter)
+			jobToRun := job
+			jobLogWriter := logWriter
+			var redactor *secrets.RedactingWriter
+			if len(job.Secrets) > 0 {
+				resolved, resolveErr := s.store.ResolveSecrets(jobCtx, s.secretsCipher, store.SecretScope{
+					OrgID: run.OrgID,
+					Repo:  run.GitHubRepo,
+				}, job.Secrets)
+				if resolveErr != nil {
+					mu.Lock()
+					jobStatuses[jobName] = drevtypes.StatusFailed
+					mu.Unlock()
+					if s.store != nil {
+						_ = s.store.UpdateRunJobStatus(context.Background(), rj.ID, drevtypes.StatusFailed)
+					}
+					return fmt.Errorf("resolving secrets for job %s: %w", job.Name, resolveErr)
+				}
+				// Verify every requested secret exists (fail closed on missing secret).
+				var secretValues []string
+				envCopy := make(map[string]string, len(job.Env)+len(resolved))
+				for k, v := range job.Env {
+					envCopy[k] = v
+				}
+				for _, secName := range job.Secrets {
+					val, ok := resolved[secName]
+					if !ok {
+						mu.Lock()
+						jobStatuses[jobName] = drevtypes.StatusFailed
+						mu.Unlock()
+						if s.store != nil {
+							_ = s.store.UpdateRunJobStatus(context.Background(), rj.ID, drevtypes.StatusFailed)
+						}
+						return fmt.Errorf("missing required secret %q for job %s", secName, job.Name)
+					}
+					envCopy[secName] = val
+					secretValues = append(secretValues, val)
+				}
+				jobToRun.Env = envCopy
+				if logWriter != nil && len(secretValues) > 0 {
+					rw, rwErr := secrets.NewRedactingWriter(logWriter, secretValues)
+					if rwErr != nil {
+						mu.Lock()
+						jobStatuses[jobName] = drevtypes.StatusFailed
+						mu.Unlock()
+						if s.store != nil {
+							_ = s.store.UpdateRunJobStatus(context.Background(), rj.ID, drevtypes.StatusFailed)
+						}
+						return fmt.Errorf("initializing secret redactor for job %s: %w", job.Name, rwErr)
+					}
+					redactor = rw
+					jobLogWriter = rw
+				}
+			}
+
+			err = s.runner.RunJob(jobCtx, run, &jobToRun, jobWorkspace, jobLogWriter)
+			if redactor != nil {
+				_ = redactor.Close()
+			}
 
 			mu.Lock()
 			if err != nil {

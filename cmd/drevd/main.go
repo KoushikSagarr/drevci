@@ -23,6 +23,7 @@ import (
 	"github.com/drevci/drev/internal/queue"
 	"github.com/drevci/drev/internal/runner"
 	"github.com/drevci/drev/internal/scheduler"
+	"github.com/drevci/drev/internal/secrets"
 	"github.com/drevci/drev/internal/store"
 	"github.com/drevci/drev/internal/streamer"
 	"github.com/drevci/drev/internal/webhook"
@@ -224,7 +225,19 @@ func main() {
 			wsRecCancel()
 			workspace.LogReconciliationSummary(log.Printf, wsSummary, wsRecErr)
 
+			// Secrets encryption key (optional; malformed key fails startup)
+			secretsCipher, err := secrets.LoadKeyFromEnv()
+			if err != nil {
+				return fmt.Errorf("invalid secrets configuration: %w", err)
+			}
+			if secretsCipher != nil {
+				fmt.Println("Secrets encryption enabled")
+			} else {
+				fmt.Println("Secrets encryption disabled (DREV_SECRETS_KEY not set)")
+			}
+
 			sched := scheduler.New(r, s, scheduler.WithWorkspaceDir(wsRoot))
+			sched.SetSecretsCipher(secretsCipher)
 			p := parser.NewParser()
 			stream := streamer.New(logDir)
 
@@ -306,6 +319,7 @@ func main() {
 			wh := webhook.New(s, q, p, stream, webhookSecret, webhookConfig)
 			h := api.New(s, sched, p, stream, q, workers, wh, logDir, notifEnabled)
 			h.SetRegistry(wp.Registry())
+			h.SetSecretsCipher(secretsCipher)
 
 			addr := fmt.Sprintf("%s:%d", host, port)
 			server := &http.Server{
