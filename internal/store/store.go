@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/drevci/drev/internal/secrets"
 	"github.com/drevci/drev/pkg/drevtypes"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
@@ -52,6 +53,21 @@ CREATE TABLE IF NOT EXISTS check_run_deliveries (
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS secrets (
+	id TEXT PRIMARY KEY,
+	org_id TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	ciphertext BLOB NOT NULL,
+	nonce BLOB NOT NULL,
+	key_version INTEGER NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(org_id, repo, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_secrets_scope ON secrets(org_id, repo);
 
 CREATE TABLE IF NOT EXISTS run_jobs (
 	id          TEXT PRIMARY KEY,
@@ -125,6 +141,12 @@ type Store interface {
 	ClaimDueCheckRunDeliveries(ctx context.Context, leaseDuration time.Duration, limit int) ([]ClaimedCheckRunDelivery, error)
 	CompleteCheckRunDelivery(ctx context.Context, runID string, leaseToken string, reportedStatus drevtypes.RunStatus) error
 	RetryCheckRunDelivery(ctx context.Context, runID string, leaseToken string, nextAttemptAt time.Time, lastErr string) error
+
+	// ── Secrets management methods ─────────────────────────────────────────
+	SetSecret(ctx context.Context, cipher *secrets.Cipher, scope SecretScope, name, plaintext string) (*SecretMetadata, error)
+	DeleteSecret(ctx context.Context, scope SecretScope, name string) error
+	ListSecretNames(ctx context.Context, scope SecretScope) ([]SecretMetadata, error)
+	ResolveSecrets(ctx context.Context, cipher *secrets.Cipher, scope SecretScope, names []string) (map[string]string, error)
 	ListRuns(ctx context.Context, limit int) ([]*drevtypes.Run, error)
 	ListRunsByOrg(ctx context.Context, orgID string, limit int) ([]*drevtypes.Run, error)
 	CreateRunJob(ctx context.Context, job *drevtypes.RunJob) error
